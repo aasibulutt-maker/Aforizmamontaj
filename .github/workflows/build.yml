@@ -1,4 +1,4 @@
-name: OtoMontaj Pro APK Derle
+name: Aforizma Studio Pro v2 Derle
 
 on:
   push:
@@ -24,26 +24,36 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Proje dosyalarını düzenle ve APK derle
+      - name: Pro Proje Kur ve APK Derle
         run: |
-          mkdir -p clean_build/app/src/main/java/com/otomontaj/app
+          mkdir -p pro_build/app/src/main/java/com/aforizmastudio/pro
 
-          MANIFEST=$(find . -maxdepth 25 -not -path './.git/*' -not -path './clean_build/*' -name 'AndroidManifest.xml' | head -n 1)
-          ENGINE=$(find . -maxdepth 25 -not -path './.git/*' -not -path './clean_build/*' -name 'MontajEngine.kt' | head -n 1)
-          ACTIVITY=$(find . -maxdepth 25 -not -path './.git/*' -not -path './clean_build/*' -name 'MainActivity.kt' | head -n 1)
+          MANIFEST=$(find . -maxdepth 25 -not -path './.git/*' -not -path './pro_build/*' -name 'AndroidManifest.xml' | head -n 1)
+          if [ -z "$MANIFEST" ]; then
+            echo "HATA: AndroidManifest.xml bulunamadi!"
+            exit 1
+          fi
+          cp "$MANIFEST" pro_build/app/src/main/AndroidManifest.xml
 
-          cp "$MANIFEST" clean_build/app/src/main/AndroidManifest.xml
-          cp "$ENGINE" clean_build/app/src/main/java/com/otomontaj/app/MontajEngine.kt
-          cp "$ACTIVITY" clean_build/app/src/main/java/com/otomontaj/app/MainActivity.kt
+          KT_COUNT=0
+          for f in $(find . -maxdepth 25 -not -path './.git/*' -not -path './pro_build/*' -name '*.kt'); do
+            cp "$f" pro_build/app/src/main/java/com/aforizmastudio/pro/
+            KT_COUNT=$((KT_COUNT + 1))
+          done
+          echo "Bulunan Kotlin dosyasi: $KT_COUNT"
+          if [ "$KT_COUNT" -lt 6 ]; then
+            echo "Tum 6 Kotlin dosyasi henuz yuklenmedi (su an $KT_COUNT adet). Paket 2 dosyalarini ekleyince derleme tamamlanacak."
+            exit 1
+          fi
 
-          cat << 'EOF' > clean_build/gradle.properties
-          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+          cat << 'EOF' > pro_build/gradle.properties
+          org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
           EOF
 
-          cat << 'EOF' > clean_build/settings.gradle.kts
+          cat << 'EOF' > pro_build/settings.gradle.kts
           pluginManagement {
               repositories {
                   google()
@@ -58,31 +68,31 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "OtoMontajPro"
+          rootProject.name = "AforizmaStudioPro"
           include(":app")
           EOF
 
-          cat << 'EOF' > clean_build/build.gradle.kts
+          cat << 'EOF' > pro_build/build.gradle.kts
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
           EOF
 
-          cat << 'EOF' > clean_build/app/build.gradle.kts
+          cat << 'EOF' > pro_build/app/build.gradle.kts
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
           android {
-              namespace = "com.otomontaj.app"
+              namespace = "com.aforizmastudio.pro"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.otomontaj.app"
+                  applicationId = "com.aforizmastudio.pro"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0-PRO"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -91,6 +101,11 @@ jobs:
               kotlinOptions {
                   jvmTarget = "17"
                   freeCompilerArgs += "-opt-in=androidx.media3.common.util.UnstableApi"
+              }
+              packaging {
+                  resources {
+                      excludes += "/META-INF/{AL2.0,LGPL2.1}"
+                  }
               }
           }
           dependencies {
@@ -101,14 +116,16 @@ jobs:
               implementation("androidx.media3:media3-common:1.4.1")
               implementation("androidx.media3:media3-effect:1.4.1")
               implementation("androidx.media3:media3-transformer:1.4.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("com.google.code.gson:gson:2.11.0")
           }
           EOF
 
-          cd clean_build
+          cd pro_build
           gradle assembleDebug --no-daemon
 
       - name: APK Yükle
         uses: actions/upload-artifact@v4
         with:
-          name: OtoMontajPro-v1-APK
-          path: clean_build/app/build/outputs/apk/debug/app-debug.apk
+          name: AforizmaStudioPro-v2-APK
+          path: pro_build/app/build/outputs/apk/debug/app-debug.apk
