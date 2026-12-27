@@ -1,14 +1,49 @@
 package com.otomontaj.app
 
 import android.content.Context
-import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.FFmpegKitConfig
-import com.arthenica.ffmpegkit.FFprobeKit
-import com.arthenica.ffmpegkit.ReturnCode
+import android.graphics.*
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.Contrast
+import androidx.media3.effect.HslAdjustment
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.Presentation
+import androidx.media3.effect.RgbAdjustment
+import androidx.media3.effect.ScaleAndRotateTransformation
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import com.google.common.collect.ImmutableList
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 enum class SubtitleStyle(val title: String) {
     VIRAL("Viral Patlama"),
@@ -17,18 +52,18 @@ enum class SubtitleStyle(val title: String) {
     MINIMAL_BOX("Temiz Kutu")
 }
 
-enum class ColorFilter(val title: String, val vf: String) {
-    NONE("Filtresiz", ""),
-    STUDIO("Doğal Stüdyo", "eq=contrast=1.08:saturation=1.06:brightness=0.02,unsharp=5:5:0.7:5:5:0.0"),
-    DEEP_NIGHT("Derin Gece", "eq=contrast=1.16:brightness=-0.04:saturation=0.92,vignette=PI/4"),
-    WARM("Sıcak Denge", "eq=contrast=1.06:saturation=1.14:gamma_r=1.06:gamma_b=0.94"),
-    BW_DRAMA("Dramatik S&B", "hue=s=0,eq=contrast=1.26:brightness=-0.03,vignette=PI/4")
+enum class ColorFilter(val title: String) {
+    NONE("Filtresiz"),
+    STUDIO("Doğal Stüdyo"),
+    DEEP_NIGHT("Derin Gece"),
+    WARM("Sıcak Denge"),
+    BW_DRAMA("Dramatik S&B")
 }
 
-enum class SilenceMode(val title: String, val minDuration: Double, val noiseDb: Int) {
-    OFF("Kapalı", 0.0, -32),
-    NATURAL("Doğal (0.45 sn)", 0.45, -32),
-    FAST("Sıkı / Hızlı (0.25 sn)", 0.25, -30)
+enum class SilenceMode(val title: String, val minDurationMs: Long, val noiseDb: Double) {
+    OFF("Kapalı", 0L, -34.0),
+    NATURAL("Doğal (0.45 sn)", 450L, -34.0),
+    FAST("Sıkı / Hızlı (0.25 sn)", 250L, -31.0)
 }
 
 enum class HookMode(val title: String) {
@@ -66,387 +101,721 @@ object MontajEngine {
         onStatus: (String) -> Unit
     ): RenderResult {
         return try {
-            FFmpegKitConfig.setFontDirectoryList(context, listOf("/system/fonts"), emptyMap())
-
             onStatus("Video analiz ediliyor...")
-            val mediaInfo = FFprobeKit.getMediaInformation(inputFile.absolutePath)?.mediaInformation
-            val totalDuration = mediaInfo?.duration?.toDoubleOrNull() ?: 10.0
-            val hasAudio = mediaInfo?.streams?.any { it.type == "audio" } ?: true
+            val totalDurationMs = getDurationMs(inputFile)
+            val totalDurationSec = totalDurationMs / 1000.0
 
-            var segments = listOf(0.0 to totalDuration)
+            var segmentsMs = listOf(0L to totalDurationMs)
 
-            if (hasAudio && config.silenceMode != SilenceMode.OFF) {
+            if (config.silenceMode != SilenceMode.OFF && totalDurationMs > 1200L) {
                 onStatus("Sessiz boşluklar tespit ediliyor...")
-                segments = detectSpeechSegments(
-                    inputPath = inputFile.absolutePath,
-                    totalDuration = totalDuration,
+                segmentsMs = detectSpeechSegmentsMs(
+                    inputFile = inputFile,
+                    totalDurationMs = totalDurationMs,
                     noiseDb = config.silenceMode.noiseDb,
-                    minSilence = config.silenceMode.minDuration
+                    minSilenceMs = config.silenceMode.minDurationMs
                 )
             }
 
-            // Sessizlik kesimi kapalıysa ama Oto-Zoom açıksa, 3.5 sn'lik ritmik kesitler oluştur
-            if (config.enableAutoZoom && segments.size == 1 && totalDuration > 4.5) {
-                segments = splitForZoom(totalDuration, 3.5)
+            if (config.enableAutoZoom && segmentsMs.size == 1 && totalDurationMs > 4500L) {
+                segmentsMs = splitForZoomMs(totalDurationMs, 3500L)
             }
 
-            val finalDuration = segments.sumOf { it.second - it.first }.coerceAtLeast(0.5)
+            val finalDurationMs = segmentsMs.sumOf { (it.second - it.first).coerceAtLeast(0L) }.coerceAtLeast(500L)
+            val finalDurationSec = finalDurationMs / 1000.0
 
-            var assFile: File? = null
+            val inputUri = Uri.fromFile(inputFile)
+            val editedItems = segmentsMs.mapIndexed { idx, (startMs, endMs) ->
+                val clipItem = MediaItem.Builder()
+                    .setUri(inputUri)
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(startMs)
+                            .setEndPositionMs(endMs)
+                            .build()
+                    )
+                    .build()
+
+                val videoEffects = mutableListOf<Effect>()
+                videoEffects.add(
+                    Presentation.createForWidthAndHeight(
+                        720,
+                        1280,
+                        Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                    )
+                )
+
+                if (config.enableAutoZoom && (idx % 2 == 1)) {
+                    videoEffects.add(
+                        ScaleAndRotateTransformation.Builder()
+                            .setScale(1.12f, 1.12f)
+                            .build()
+                    )
+                }
+
+                videoEffects.addAll(buildColorEffects(config.colorFilter))
+
+                EditedMediaItem.Builder(clipItem)
+                    .setEffects(Effects(emptyList(), videoEffects))
+                    .build()
+            }
+
+            val sequence = EditedMediaItemSequence(editedItems)
+
+            val needVignette = config.colorFilter == ColorFilter.DEEP_NIGHT || config.colorFilter == ColorFilter.BW_DRAMA
             val hasHook = config.hookMode != HookMode.OFF && config.hookText.isNotBlank()
             val hasSubs = config.scriptText.isNotBlank()
 
-            if (hasHook || hasSubs) {
-                onStatus("Dinamik alt yazı ve kanca katmanı hazırlanıyor...")
-                assFile = File(context.cacheDir, "otomontaj_subs.ass")
-                val assContent = buildAssFile(
+            val compositionVideoEffects = mutableListOf<Effect>()
+            if (needVignette || hasHook || hasSubs) {
+                val overlay: TextureOverlay = DynamicSubtitleOverlay(
                     config = config,
-                    totalDuration = finalDuration
+                    totalDurationUs = finalDurationMs * 1000L,
+                    drawVignette = needVignette
                 )
-                assFile.writeText(assContent, Charsets.UTF_8)
+                compositionVideoEffects.add(OverlayEffect(ImmutableList.of(overlay)))
             }
 
-            onStatus("Montaj işleniyor (${segments.size} sahne)...")
+            val compositionAudioProcessors = mutableListOf<AudioProcessor>()
+            if (config.cleanAudio) {
+                compositionAudioProcessors.add(VoiceBoostAudioProcessor())
+            }
+
+            val composition = Composition.Builder(listOf(sequence))
+                .setEffects(Effects(compositionAudioProcessors, compositionVideoEffects))
+                .build()
+
             val outputFile = File(context.cacheDir, "otomontaj_out_${System.currentTimeMillis()}.mp4")
-            val filterComplex = buildFilterComplex(
-                segments = segments,
-                hasAudio = hasAudio,
-                config = config,
-                assFile = assFile
-            )
+            if (outputFile.exists()) outputFile.delete()
 
-            val args = mutableListOf(
-                "-y",
-                "-i", inputFile.absolutePath,
-                "-filter_complex", filterComplex,
-                "-map", "[vout]"
-            )
+            onStatus("Montaj başlıyor (${segmentsMs.size} sahne)...")
 
-            if (hasAudio) {
-                args.addAll(listOf("-map", "[aout]", "-c:a", "aac", "-b:a", "128k"))
-            } else {
-                args.add("-an")
+            val latch = CountDownLatch(1)
+            var exportError: String? = null
+            var exportSuccess = false
+            var activeTransformer: Transformer? = null
+
+            val mainHandler = Handler(Looper.getMainLooper())
+            mainHandler.post {
+                try {
+                    val transformer = Transformer.Builder(context)
+                        .setVideoMimeType(MimeTypes.VIDEO_H264)
+                        .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                        .addListener(object : Transformer.Listener {
+                            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                exportSuccess = true
+                                latch.countDown()
+                            }
+
+                            override fun onError(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                                exportException: ExportException
+                            ) {
+                                exportError = "Render hatası: ${exportException.errorCodeName} - ${exportException.message}"
+                                latch.countDown()
+                            }
+                        })
+                        .build()
+
+                    activeTransformer = transformer
+                    transformer.start(composition, outputFile.absolutePath)
+                } catch (e: Exception) {
+                    exportError = "Başlatma hatası: ${e.message}"
+                    latch.countDown()
+                }
             }
 
-            args.addAll(
-                listOf(
-                    "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
-                    "-pix_fmt", "yuv420p",
-                    "-r", "30",
-                    "-movflags", "+faststart",
-                    outputFile.absolutePath
-                )
-            )
+            val progressHolder = ProgressHolder()
+            while (!latch.await(350, TimeUnit.MILLISECONDS)) {
+                mainHandler.post {
+                    val tr = activeTransformer ?: return@post
+                    val state = tr.getProgress(progressHolder)
+                    if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                        onStatus("Montaj işleniyor... %${progressHolder.progress} (${segmentsMs.size} sahne)")
+                    }
+                }
+            }
 
-            val session = FFmpegKit.executeWithArguments(args.toTypedArray())
-            if (ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 1000) {
+            if (exportSuccess && outputFile.exists() && outputFile.length() > 1000L) {
                 RenderResult(
                     success = true,
                     outputFile = outputFile,
-                    originalDuration = totalDuration,
-                    finalDuration = finalDuration,
-                    cutCount = segments.size
+                    originalDuration = totalDurationSec,
+                    finalDuration = finalDurationSec,
+                    cutCount = segmentsMs.size
                 )
             } else {
-                val tailLog = session.allLogsAsString.takeLast(500)
-                RenderResult(success = false, errorMessage = "Render hatası:\n$tailLog")
+                RenderResult(
+                    success = false,
+                    errorMessage = exportError ?: "Video dışa aktarılamadı."
+                )
             }
         } catch (e: Exception) {
             RenderResult(success = false, errorMessage = "Beklenmeyen hata: ${e.message}")
         }
     }
 
-    private fun detectSpeechSegments(
-        inputPath: String,
-        totalDuration: Double,
-        noiseDb: Int,
-        minSilence: Double
-    ): List<Pair<Double, Double>> {
-        val args = arrayOf(
-            "-i", inputPath,
-            "-af", "silencedetect=noise=${noiseDb}dB:d=${fmt(minSilence)}",
-            "-f", "null", "-"
-        )
-        val session = FFmpegKit.executeWithArguments(args)
-        val logs = session.allLogsAsString ?: ""
-
-        val startRegex = Regex("""silence_start:\s*([0-9.]+)""")
-        val endRegex = Regex("""silence_end:\s*([0-9.]+)""")
-
-        val silences = mutableListOf<Pair<Double, Double>>()
-        var pendingStart: Double? = null
-
-        for (line in logs.lines()) {
-            val sMatch = startRegex.find(line)
-            if (sMatch != null) {
-                pendingStart = sMatch.groupValues[1].toDoubleOrNull()
-            }
-            val eMatch = endRegex.find(line)
-            if (eMatch != null && pendingStart != null) {
-                val endVal = eMatch.groupValues[1].toDoubleOrNull()
-                if (endVal != null && endVal > pendingStart) {
-                    silences.add(pendingStart to endVal)
-                }
-                pendingStart = null
+    private fun getDurationMs(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 10_000L
+        } catch (e: Exception) {
+            10_000L
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
             }
         }
-
-        if (pendingStart != null && totalDuration > pendingStart) {
-            silences.add(pendingStart to totalDuration)
-        }
-
-        if (silences.isEmpty()) return listOf(0.0 to totalDuration)
-
-        val pad = 0.08
-        val rawSegments = mutableListOf<Pair<Double, Double>>()
-        var cursor = 0.0
-
-        for ((sStart, sEnd) in silences) {
-            val segEnd = min(totalDuration, sStart + pad)
-            if (segEnd - cursor > 0.18) {
-                rawSegments.add(cursor to segEnd)
-            }
-            cursor = max(cursor, sEnd - pad)
-        }
-        if (totalDuration - cursor > 0.18) {
-            rawSegments.add(cursor to totalDuration)
-        }
-
-        if (rawSegments.isEmpty()) return listOf(0.0 to totalDuration)
-
-        // Çakışan segmentleri birleştir ve maksimum 24 kesit ile sınırla
-        val merged = mutableListOf<Pair<Double, Double>>()
-        for (seg in rawSegments) {
-            if (merged.isEmpty()) {
-                merged.add(seg)
-            } else {
-                val last = merged.last()
-                if (seg.first <= last.second + 0.12) {
-                    merged[merged.lastIndex] = last.first to max(last.second, seg.second)
-                } else {
-                    merged.add(seg)
-                }
-            }
-        }
-
-        while (merged.size > 24) {
-            var smallestGapIdx = 0
-            var smallestGap = Double.MAX_VALUE
-            for (i in 0 until merged.size - 1) {
-                val gap = merged[i + 1].first - merged[i].second
-                if (gap < smallestGap) {
-                    smallestGap = gap
-                    smallestGapIdx = i
-                }
-            }
-            val combined = merged[smallestGapIdx].first to merged[smallestGapIdx + 1].second
-            merged[smallestGapIdx] = combined
-            merged.removeAt(smallestGapIdx + 1)
-        }
-
-        return merged
     }
 
-    private fun splitForZoom(totalDuration: Double, chunkLen: Double): List<Pair<Double, Double>> {
-        val list = mutableListOf<Pair<Double, Double>>()
-        var t = 0.0
-        while (t < totalDuration - 0.5) {
-            val next = min(totalDuration, t + chunkLen)
+    private fun buildColorEffects(filter: ColorFilter): List<Effect> {
+        return when (filter) {
+            ColorFilter.NONE -> emptyList()
+            ColorFilter.STUDIO -> listOf(
+                Contrast(0.10f),
+                HslAdjustment.Builder()
+                    .adjustSaturation(8f)
+                    .adjustLightness(2f)
+                    .build()
+            )
+            ColorFilter.DEEP_NIGHT -> listOf(
+                Contrast(0.18f),
+                HslAdjustment.Builder()
+                    .adjustSaturation(-10f)
+                    .adjustLightness(-4f)
+                    .build()
+            )
+            ColorFilter.WARM -> listOf(
+                Contrast(0.08f),
+                HslAdjustment.Builder()
+                    .adjustSaturation(14f)
+                    .build(),
+                RgbAdjustment.Builder()
+                    .setRedScale(1.06f)
+                    .setBlueScale(0.92f)
+                    .build()
+            )
+            ColorFilter.BW_DRAMA -> listOf(
+                HslAdjustment.Builder()
+                    .adjustSaturation(-100f)
+                    .adjustLightness(-3f)
+                    .build(),
+                Contrast(0.28f)
+            )
+        }
+    }
+
+    private fun detectSpeechSegmentsMs(
+        inputFile: File,
+        totalDurationMs: Long,
+        noiseDb: Double,
+        minSilenceMs: Long
+    ): List<Pair<Long, Long>> {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+
+        return try {
+            extractor.setDataSource(inputFile.absolutePath)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+
+            if (audioTrackIndex < 0 || audioFormat == null) {
+                return listOf(0L to totalDurationMs)
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return listOf(0L to totalDurationMs)
+            val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else 44100
+            val channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else 1
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(audioFormat, null, null, 0)
+            codec.start()
+
+            val windowMs = 50L
+            val windowSamples = max(1, (sampleRate * channelCount * windowMs / 1000L).toInt())
+            val frameDbList = mutableListOf<Double>()
+
+            var sumSquares = 0.0
+            var sampleCounter = 0
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var guardIterations = 0
+
+            while (!outputDone && guardIterations < 40_000) {
+                guardIterations++
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 5_000L)
+                if (outIdx >= 0) {
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && bufferInfo.size > 0) {
+                        outBuf.position(bufferInfo.offset)
+                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                        outBuf.order(ByteOrder.LITTLE_ENDIAN)
+
+                        while (outBuf.remaining() >= 2) {
+                            val s = outBuf.short.toDouble() / 32768.0
+                            sumSquares += s * s
+                            sampleCounter++
+                            if (sampleCounter >= windowSamples) {
+                                val rms = sqrt(sumSquares / sampleCounter)
+                                val db = if (rms > 1e-6) 20.0 * log10(rms) else -100.0
+                                frameDbList.add(db)
+                                sumSquares = 0.0
+                                sampleCounter = 0
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                    }
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && inputDone) {
+                    break
+                }
+            }
+
+            if (frameDbList.isEmpty()) return listOf(0L to totalDurationMs)
+
+            val silences = mutableListOf<Pair<Long, Long>>()
+            var silenceStartFrame: Int? = null
+
+            for (i in frameDbList.indices) {
+                val isSilent = frameDbList[i] < noiseDb
+                if (isSilent && silenceStartFrame == null) {
+                    silenceStartFrame = i
+                } else if (!isSilent && silenceStartFrame != null) {
+                    val sMs = silenceStartFrame * windowMs
+                    val eMs = i * windowMs
+                    if (eMs - sMs >= minSilenceMs) {
+                        silences.add(sMs to eMs)
+                    }
+                    silenceStartFrame = null
+                }
+            }
+            if (silenceStartFrame != null) {
+                val sMs = silenceStartFrame * windowMs
+                val eMs = min(totalDurationMs, frameDbList.size * windowMs)
+                if (eMs - sMs >= minSilenceMs) {
+                    silences.add(sMs to eMs)
+                }
+            }
+
+            if (silences.isEmpty()) return listOf(0L to totalDurationMs)
+
+            val padMs = 80L
+            val rawSegments = mutableListOf<Pair<Long, Long>>()
+            var cursor = 0L
+
+            for ((sStart, sEnd) in silences) {
+                val segEnd = min(totalDurationMs, sStart + padMs)
+                if (segEnd - cursor > 220L) {
+                    rawSegments.add(cursor to segEnd)
+                }
+                cursor = max(cursor, sEnd - padMs)
+            }
+            if (totalDurationMs - cursor > 220L) {
+                rawSegments.add(cursor to totalDurationMs)
+            }
+
+            if (rawSegments.isEmpty()) return listOf(0L to totalDurationMs)
+
+            val merged = mutableListOf<Pair<Long, Long>>()
+            for (seg in rawSegments) {
+                if (merged.isEmpty()) {
+                    merged.add(seg)
+                } else {
+                    val last = merged.last()
+                    if (seg.first <= last.second + 140L) {
+                        merged[merged.lastIndex] = last.first to max(last.second, seg.second)
+                    } else {
+                        merged.add(seg)
+                    }
+                }
+            }
+
+            while (merged.size > 20) {
+                var smallestGapIdx = 0
+                var smallestGap = Long.MAX_VALUE
+                for (i in 0 until merged.size - 1) {
+                    val gap = merged[i + 1].first - merged[i].second
+                    if (gap < smallestGap) {
+                        smallestGap = gap
+                        smallestGapIdx = i
+                    }
+                }
+                merged[smallestGapIdx] = merged[smallestGapIdx].first to merged[smallestGapIdx + 1].second
+                merged.removeAt(smallestGapIdx + 1)
+            }
+
+            merged
+        } catch (e: Exception) {
+            listOf(0L to totalDurationMs)
+        } finally {
+            try {
+                codec?.stop()
+                codec?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun splitForZoomMs(totalDurationMs: Long, chunkMs: Long): List<Pair<Long, Long>> {
+        val list = mutableListOf<Pair<Long, Long>>()
+        var t = 0L
+        while (t < totalDurationMs - 500L) {
+            val next = min(totalDurationMs, t + chunkMs)
             list.add(t to next)
             t = next
         }
-        return if (list.isEmpty()) listOf(0.0 to totalDuration) else list
+        return if (list.isEmpty()) listOf(0L to totalDurationMs) else list
+    }
+}
+
+private data class WordCue(
+    val startUs: Long,
+    val endUs: Long,
+    val words: List<String>,
+    val activeIdx: Int
+)
+
+private class DynamicSubtitleOverlay(
+    private val config: EditConfig,
+    private val totalDurationUs: Long,
+    private val drawVignette: Boolean
+) : BitmapOverlay() {
+
+    private val width = 720
+    private val height = 1280
+
+    private val bufA = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private val bufB = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private var useA = true
+    private var currentBitmap: Bitmap = bufA
+    private var lastStateKey: String? = null
+
+    private val hookClean = config.hookText.trim().uppercase(Locale("tr", "TR"))
+    private val cues: List<WordCue> = buildCues(config.scriptText, totalDurationUs)
+
+    private val vignettePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            width / 2f,
+            height / 2f,
+            height * 0.68f,
+            intArrayOf(Color.TRANSPARENT, Color.argb(40, 0, 0, 0), Color.argb(165, 0, 0, 0)),
+            floatArrayOf(0.45f, 0.75f, 1.0f),
+            Shader.TileMode.CLAMP
+        )
     }
 
-    private fun buildFilterComplex(
-        segments: List<Pair<Double, Double>>,
-        hasAudio: Boolean,
-        config: EditConfig,
-        assFile: File?
-    ): String {
-        val sb = StringBuilder()
+    private val subFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = 54f
+        style = Paint.Style.FILL
+    }
 
-        segments.forEachIndexed { idx, (start, end) ->
-            val zoomIn = config.enableAutoZoom && (idx % 2 == 1)
-            val scaleCrop = if (zoomIn) {
-                "scale=806:1434:force_original_aspect_ratio=increase,crop=720:1280"
+    private val subStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = 54f
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 10f
+        color = Color.BLACK
+    }
+
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val hookTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        val hookState = computeHookState(presentationTimeUs)
+        val cueIdx = cues.indexOfFirst { presentationTimeUs in it.startUs..it.endUs }
+        val stateKey = "$hookState:$cueIdx"
+
+        if (stateKey == lastStateKey) {
+            return currentBitmap
+        }
+
+        useA = !useA
+        val target = if (useA) bufA else bufB
+        target.eraseColor(Color.TRANSPARENT)
+        val canvas = Canvas(target)
+
+        if (drawVignette) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), vignettePaint)
+        }
+
+        if (hookClean.isNotEmpty()) {
+            when (hookState) {
+                1 -> drawCoverHook(canvas, hookClean)
+                2 -> drawTopBannerHook(canvas, hookClean)
+            }
+        }
+
+        if (cueIdx >= 0) {
+            drawSubtitleCue(canvas, cues[cueIdx])
+        }
+
+        lastStateKey = stateKey
+        currentBitmap = target
+        return target
+    }
+
+    private fun computeHookState(timeUs: Long): Int {
+        if (hookClean.isEmpty() || config.hookMode == HookMode.OFF) return 0
+        val hookEndUs = min(totalDurationUs, 2_600_000L)
+        if (timeUs > hookEndUs) return 0
+        return when (config.hookMode) {
+            HookMode.TOP_BANNER -> 2
+            HookMode.COVER_HOOK -> if (timeUs <= 450_000L) 1 else 2
+            HookMode.OFF -> 0
+        }
+    }
+
+    private fun drawTopBannerHook(canvas: Canvas, text: String) {
+        hookTextPaint.textSize = 38f
+        hookTextPaint.color = Color.BLACK
+        val lines = wrapText(text, hookTextPaint, 580f)
+        val lineHeight = 48f
+        val boxTop = 145f
+        val boxBottom = boxTop + lines.size * lineHeight + 30f
+
+        boxPaint.color = Color.parseColor("#FFD700")
+        val rect = RectF(56f, boxTop, width - 56f, boxBottom)
+        canvas.drawRoundRect(rect, 18f, 18f, boxPaint)
+
+        var y = boxTop + 50f
+        for (line in lines) {
+            canvas.drawText(line, width / 2f, y, hookTextPaint)
+            y += lineHeight
+        }
+    }
+
+    private fun drawCoverHook(canvas: Canvas, text: String) {
+        boxPaint.color = Color.argb(155, 0, 0, 0)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), boxPaint)
+
+        hookTextPaint.textSize = 54f
+        hookTextPaint.color = Color.WHITE
+        val lines = wrapText(text, hookTextPaint, 590f)
+        val lineHeight = 68f
+        val totalH = lines.size * lineHeight
+        val startY = (height - totalH) / 2f + 35f
+
+        boxPaint.color = Color.argb(220, 15, 18, 25)
+        val cardRect = RectF(44f, startY - 72f, width - 44f, startY + totalH - 18f)
+        canvas.drawRoundRect(cardRect, 24f, 24f, boxPaint)
+
+        var y = startY
+        for (line in lines) {
+            canvas.drawText(line, width / 2f, y, hookTextPaint)
+            y += lineHeight
+        }
+    }
+
+    private fun drawSubtitleCue(canvas: Canvas, cue: WordCue) {
+        val (normalColor, activeColor, drawBox) = when (config.subtitleStyle) {
+            SubtitleStyle.VIRAL -> Triple(Color.WHITE, Color.parseColor("#FFE600"), false)
+            SubtitleStyle.GOLD_NIGHT -> Triple(Color.parseColor("#F3F4F6"), Color.parseColor("#FFD700"), false)
+            SubtitleStyle.RED_ALERT -> Triple(Color.WHITE, Color.parseColor("#FF3B30"), false)
+            SubtitleStyle.MINIMAL_BOX -> Triple(Color.WHITE, Color.parseColor("#FFE600"), true)
+        }
+
+        var baseSize = 54f
+        var activeSize = 62f
+
+        fun measureTotalWidth(base: Float, act: Float): Float {
+            var total = 0f
+            val spaceW = base * 0.30f
+            cue.words.forEachIndexed { idx, w ->
+                subFillPaint.textSize = if (idx == cue.activeIdx) act else base
+                total += subFillPaint.measureText(w)
+                if (idx < cue.words.lastIndex) total += spaceW
+            }
+            return total
+        }
+
+        var totalW = measureTotalWidth(baseSize, activeSize)
+        if (totalW > 630f) {
+            val factor = 630f / totalW
+            baseSize *= factor
+            activeSize *= factor
+            totalW = measureTotalWidth(baseSize, activeSize)
+        }
+
+        val baselineY = 955f
+        val startX = (width - totalW) / 2f
+
+        if (drawBox) {
+            boxPaint.color = Color.argb(185, 10, 12, 18)
+            val rect = RectF(
+                startX - 26f,
+                baselineY - activeSize - 10f,
+                startX + totalW + 26f,
+                baselineY + 26f
+            )
+            canvas.drawRoundRect(rect, 18f, 18f, boxPaint)
+        }
+
+        var cursorX = startX
+        val spaceW = baseSize * 0.30f
+
+        cue.words.forEachIndexed { idx, word ->
+            val isActive = idx == cue.activeIdx
+            val sz = if (isActive) activeSize else baseSize
+            val yPos = if (isActive) baselineY - 3f else baselineY
+
+            subStrokePaint.textSize = sz
+            subStrokePaint.strokeWidth = if (drawBox) 5f else 11f
+            subFillPaint.textSize = sz
+            subFillPaint.color = if (isActive) activeColor else normalColor
+
+            canvas.drawText(word, cursorX, yPos, subStrokePaint)
+            canvas.drawText(word, cursorX, yPos, subFillPaint)
+
+            cursorX += subFillPaint.measureText(word) + spaceW
+        }
+    }
+
+    private fun wrapText(text: String, paint: Paint, maxWidth: Float): List<String> {
+        val words = text.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val lines = mutableListOf<String>()
+        var current = ""
+        for (w in words) {
+            val candidate = if (current.isEmpty()) w else "$current $w"
+            if (paint.measureText(candidate) <= maxWidth || current.isEmpty()) {
+                current = candidate
             } else {
-                "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
-            }
-            val vLabel = if (segments.size == 1) "vcat" else "v$idx"
-            sb.append("[0:v]trim=start=${fmt(start)}:end=${fmt(end)},setpts=PTS-STARTPTS,$scaleCrop,setsar=1[$vLabel];")
-
-            if (hasAudio) {
-                val aLabel = if (segments.size == 1) "acat" else "a$idx"
-                sb.append("[0:a]atrim=start=${fmt(start)}:end=${fmt(end)},asetpts=PTS-STARTPTS[$aLabel];")
+                lines.add(current)
+                current = w
             }
         }
-
-        if (segments.size > 1) {
-            if (hasAudio) {
-                for (i in segments.indices) {
-                    sb.append("[v$i][a$i]")
-                }
-                sb.append("concat=n=${segments.size}:v=1:a=1[vcat][acat];")
-            } else {
-                for (i in segments.indices) {
-                    sb.append("[v$i]")
-                }
-                sb.append("concat=n=${segments.size}:v=1:a=0[vcat];")
-            }
-        }
-
-        val postVideo = mutableListOf("fps=30")
-        if (config.colorFilter.vf.isNotEmpty()) {
-            postVideo.add(config.colorFilter.vf)
-        }
-        if (assFile != null) {
-            val escapedPath = assFile.absolutePath.replace("'", "\\'")
-            postVideo.add("ass='$escapedPath':fontsdir='/system/fonts'")
-        }
-        sb.append("[vcat]${postVideo.joinToString(",")}[vout]")
-
-        if (hasAudio) {
-            sb.append(";")
-            if (config.cleanAudio) {
-                sb.append("[acat]highpass=f=80,dynaudnorm=f=150:g=15[aout]")
-            } else {
-                sb.append("[acat]anull[aout]")
-            }
-        }
-
-        return sb.toString()
+        if (current.isNotEmpty()) lines.add(current)
+        return lines
     }
 
-    private fun buildAssFile(config: EditConfig, totalDuration: Double): String {
-        val (primaryCol, highlightCol, outlineCol, backCol, borderStyle, outlineSize, shadowSize) = when (config.subtitleStyle) {
-            SubtitleStyle.VIRAL -> StyleParams("&H00FFFFFF", "&H0000E6FF", "&H00000000", "&H80000000", 1, 5, 2)
-            SubtitleStyle.GOLD_NIGHT -> StyleParams("&H00EFEFEF", "&H0000D7FF", "&H00121212", "&H90000000", 1, 4, 4)
-            SubtitleStyle.RED_ALERT -> StyleParams("&H00FFFFFF", "&H002E2EFF", "&H00000000", "&H80000000", 1, 5, 2)
-            SubtitleStyle.MINIMAL_BOX -> StyleParams("&H00FFFFFF", "&H0000E6FF", "&H90000000", "&H90000000", 3, 10, 0)
+    private fun buildCues(script: String, durationUs: Long): List<WordCue> {
+        val words = script.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+
+        val chunks = mutableListOf<List<String>>()
+        var currentChunk = mutableListOf<String>()
+        var currentChars = 0
+
+        for (w in words) {
+            if (currentChunk.size >= 3 || (currentChunk.isNotEmpty() && currentChars + w.length > 17)) {
+                chunks.add(currentChunk)
+                currentChunk = mutableListOf()
+                currentChars = 0
+            }
+            currentChunk.add(w)
+            currentChars += w.length + 1
         }
+        if (currentChunk.isNotEmpty()) chunks.add(currentChunk)
 
-        val sb = StringBuilder()
-        sb.appendLine("[Script Info]")
-        sb.appendLine("ScriptType: v4.00+")
-        sb.appendLine("PlayResX: 720")
-        sb.appendLine("PlayResY: 1280")
-        sb.appendLine("WrapStyle: 2")
-        sb.appendLine()
-        sb.appendLine("[V4+ Styles]")
-        sb.appendLine("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding")
-        sb.appendLine("Style: Sub,Roboto,54,$primaryCol,&H00FFFFFF,$outlineCol,$backCol,-1,0,0,0,100,100,0,0,$borderStyle,$outlineSize,$shadowSize,2,45,45,320,1")
-        sb.appendLine("Style: HookTop,Roboto,44,&H00000000,&H00000000,&H0000E6FF,&H0000E6FF,-1,0,0,0,100,100,0,0,3,14,0,8,50,50,150,1")
-        sb.appendLine("Style: HookCover,Roboto,58,&H00FFFFFF,&H00FFFFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,18,0,5,50,50,40,1")
-        sb.appendLine()
-        sb.appendLine("[Events]")
-        sb.appendLine("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
+        val totalWeight = words.sumOf { max(2, it.length) }.toDouble()
+        val startOffsetUs = 100_000L
+        val usableUs = max(500_000L, durationUs - 200_000L)
+        var cursorUs = startOffsetUs
 
-        // 1. Kanca (Hook) Başlığı
-        val cleanHook = sanitizeAss(config.hookText.trim().uppercase(Locale("tr", "TR")))
-        if (cleanHook.isNotEmpty() && config.hookMode != HookMode.OFF) {
-            val hookEnd = min(totalDuration, 2.6)
-            when (config.hookMode) {
-                HookMode.TOP_BANNER -> {
-                    sb.appendLine("Dialogue: 2,${assTime(0.0)},${assTime(hookEnd)},HookTop,,0,0,0,,{\\fad(120,250)}$cleanHook")
-                }
-                HookMode.COVER_HOOK -> {
-                    val coverEnd = min(totalDuration, 0.45)
-                    sb.appendLine("Dialogue: 3,${assTime(0.0)},${assTime(coverEnd)},HookCover,,0,0,0,,$cleanHook")
-                    if (hookEnd > coverEnd + 0.2) {
-                        sb.appendLine("Dialogue: 2,${assTime(coverEnd)},${assTime(hookEnd)},HookTop,,0,0,0,,{\\fad(100,250)}$cleanHook")
-                    }
-                }
-                HookMode.OFF -> {}
+        val list = mutableListOf<WordCue>()
+        for (chunk in chunks) {
+            for (activeIdx in chunk.indices) {
+                val w = chunk[activeIdx]
+                val durUs = (usableUs * (max(2, w.length) / totalWeight)).toLong().coerceAtLeast(80_000L)
+                val endUs = min(durationUs, cursorUs + durUs)
+                list.add(WordCue(cursorUs, endUs, chunk, activeIdx))
+                cursorUs = endUs
             }
         }
+        return list
+    }
+}
 
-        // 2. Kelime Kelime Dinamik Alt Yazılar
-        val words = config.scriptText
-            .trim()
-            .split(Regex("""\s+"""))
-            .map { sanitizeAss(it) }
-            .filter { it.isNotEmpty() }
+private class VoiceBoostAudioProcessor : BaseAudioProcessor() {
+    private var env = 0.1f
+    private var prevIn = 0f
+    private var prevOut = 0f
 
-        if (words.isNotEmpty()) {
-            // 2-3 kelimelik okunaklı gruplar oluştur
-            val chunks = mutableListOf<List<String>>()
-            var currentChunk = mutableListOf<String>()
-            var currentChars = 0
-
-            for (w in words) {
-                if (currentChunk.size >= 3 || (currentChunk.isNotEmpty() && currentChars + w.length > 18)) {
-                    chunks.add(currentChunk)
-                    currentChunk = mutableListOf()
-                    currentChars = 0
-                }
-                currentChunk.add(w)
-                currentChars += w.length + 1
-            }
-            if (currentChunk.isNotEmpty()) chunks.add(currentChunk)
-
-            val totalWeight = words.sumOf { max(2, it.length) }.toDouble()
-            val startOffset = 0.1
-            val usableDuration = max(0.5, totalDuration - 0.2)
-            var cursor = startOffset
-
-            for (chunk in chunks) {
-                val wordDurations = chunk.map { w ->
-                    usableDuration * (max(2, w.length) / totalWeight)
-                }
-
-                for (activeIdx in chunk.indices) {
-                    val wStart = cursor
-                    val wEnd = min(totalDuration, cursor + wordDurations[activeIdx])
-                    cursor = wEnd
-
-                    val lineText = chunk.mapIndexed { i, word ->
-                        if (i == activeIdx) {
-                            "{\\c${highlightCol}&\\fscx114\\fscy114\\t(0,90,\\fscx104\\fscy104)}$word{\\r}"
-                        } else {
-                            word
-                        }
-                    }.joinToString(" ")
-
-                    sb.appendLine("Dialogue: 1,${assTime(wStart)},${assTime(wEnd)},Sub,,0,0,0,,$lineText")
-                }
-            }
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        return if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) {
+            inputAudioFormat
+        } else {
+            AudioProcessor.AudioFormat.NOT_SET
         }
-
-        return sb.toString()
     }
 
-    private fun sanitizeAss(text: String): String {
-        return text
-            .replace("\\", "")
-            .replace("{", "")
-            .replace("}", "")
-            .replace("\n", " ")
-            .replace("\r", "")
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining == 0) return
+        val outBuffer = replaceOutputBuffer(remaining)
+        while (inputBuffer.remaining() >= 2) {
+            val raw = inputBuffer.short.toFloat() / 32768f
+            val hp = 0.96f * (prevOut + raw - prevIn)
+            prevIn = raw
+            prevOut = hp
+
+            val absVal = abs(hp)
+            env = if (absVal > env) env * 0.98f + absVal * 0.02f else env * 0.9992f + absVal * 0.0008f
+            val targetGain = (0.32f / env.coerceAtLeast(0.05f)).coerceIn(0.8f, 2.6f)
+            val boosted = tanh((hp * targetGain).toDouble()).toFloat()
+            val outShort = (boosted * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            outBuffer.putShort(outShort)
+        }
+        if (inputBuffer.hasRemaining()) {
+            outBuffer.put(inputBuffer)
+        }
+        outBuffer.flip()
     }
 
-    private fun fmt(v: Double): String = String.format(Locale.US, "%.3f", v)
-
-    private fun assTime(seconds: Double): String {
-        val safe = max(0.0, seconds)
-        val totalCs = (safe * 100).toInt()
-        val cs = totalCs % 100
-        val totalSec = totalCs / 100
-        val s = totalSec % 60
-        val m = (totalSec / 60) % 60
-        val h = totalSec / 3600
-        return String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
+    override fun onReset() {
+        env = 0.1f
+        prevIn = 0f
+        prevOut = 0f
     }
-
-    private data class StyleParams(
-        val primary: String,
-        val highlight: String,
-        val outline: String,
-        val back: String,
-        val borderStyle: Int,
-        val outlineSize: Int,
-        val shadowSize: Int
-    )
 }
